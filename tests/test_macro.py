@@ -2,8 +2,7 @@
 import importlib.util
 from pathlib import Path
 import sys
-import tempfile
-import unittest
+from localdb import LocalDB
 from types import SimpleNamespace
 from unittest.mock import patch, Mock
 from contextlib import ExitStack, nullcontext
@@ -42,12 +41,12 @@ class Denied(Echo):
         return False
 
 
-class TestMacro(unittest.IsolatedAsyncioTestCase):
+class TestMacro(LocalDB):
     def setUp(self):
         stack = self.enterContext(ExitStack())
-        path = stack.enter_context(tempfile.TemporaryDirectory())
+        super().setUp()
         self.mod = module_macro()
-        self.mod.store = Store(path)
+        self.mod.store = Store()
         self.loader = ModuleLoader()
         stack.enter_context(patch.object(Application,"LOADER",self.loader,create=True))
         classes = {'echo':Echo,'denied':Denied}
@@ -63,7 +62,6 @@ class TestMacro(unittest.IsolatedAsyncioTestCase):
         stack.enter_context(patch.object(Application,'set_current_user'))
         stack.enter_context(patch.object(Application,'IS_HTTP',False,create=True))
         stack.enter_context(patch.object(Application,'EVENT_COUNT',0,create=True))
-        stack.enter_context(patch.object(Application,'db',return_value=Mock()))
         stack.enter_context(patch.object(Application,'get_page',return_value=SimpleNamespace(
             _top_bar=SimpleNamespace(_fields=[],render=lambda mode:''))))
         stack.enter_context(patch.object(Method,'gdo_session_lock',return_value=None))
@@ -125,7 +123,7 @@ class TestMacro(unittest.IsolatedAsyncioTestCase):
         for cmd in ('macro.load morning','macro.add echo one','macro.save',
                     'macro.load morning','macro.add echo two'):
             await self.say(cmd)
-        self.mod.store=Store(self.mod.store.path.parent)
+        self.mod.store=Store()
         await self.say('morning')
         self.assertEqual(Echo.calls,[('one',)])
         self.assertIn('2. echo two',await self.say('macro.preview'))
@@ -144,3 +142,114 @@ class TestMacro(unittest.IsolatedAsyncioTestCase):
         await self.say('macro.save')
         self.assertIn('Missing argument',await self.say('limited only-one'))
         self.assertEqual(Echo.calls,[])
+
+    async def test_unknown_command_two_connections_no_legacy_access(self):
+        other = self.connection()
+        self.addCleanup(self.disconnect, other)
+        other.link.database = 'macro_test'
+        with patch('sqlite3.connect', side_effect=AssertionError('legacy file access')):
+            for db in (self.db, other):
+                with patch.object(Application, 'db', return_value=db):
+                    msg = Message('!unknown', Mode.render_txt).env_user(self.user).env_channel(self.channel)
+                    await self.mod.route(msg)
+                    self.assertEqual('!unknown', msg._message)
+                    self.assertFalse(hasattr(msg, '_macro_input'))
+            await self.say('macro.load example')
+            await self.say('macro.add echo "100% ✓"')
+            await self.say('macro.save')
+            with patch.object(Application, 'db', return_value=other):
+                self.assertEqual(self.mod.store.saved('42', 'example'), ([['echo', '100% ✓']], True))
+                self.assertIsNone(self.mod.store.saved('43', 'example'))
+                self.assertIsNone(self.mod.store.saved('42', "example' OR '1'='1"))
+                with self.assertRaises(ValueError):
+                    self.mod.store.manage('43', 'show', ['example', '42x'])
+
+    async def test_outer_transaction(self):
+        self.db.begin()
+        try:
+            self.mod.store.manage('42', 'load', ['example'])
+            with self.assertRaises(ValueError):
+                self.mod.store.manage('42', 'save', [])
+            self.assertTrue(self.db.is_in_transaction())
+            self.assertEqual('example', self.mod.store.manage('42', 'preview', []))
+        finally:
+            self.db.rollback()
+        with self.assertRaises(ValueError):
+            self.mod.store.manage('42', 'preview', [])
+
+    def legacy(self):
+        import sqlite3
+        import tempfile
+        from contextlib import closing
+        path = Path(self.enterContext(tempfile.TemporaryDirectory())) / 'macros.sqlite'
+        with closing(sqlite3.connect(path)) as old, old:
+            old.execute('CREATE TABLE macro(owner TEXT,name TEXT,steps TEXT,visible INTEGER,enabled INTEGER)')
+            old.execute('CREATE TABLE draft(owner TEXT,name TEXT,steps TEXT,dirty INTEGER)')
+            old.execute("""INSERT INTO macro VALUES('42','example','[["echo","saved"]]',1,0)""")
+            old.execute("""INSERT INTO draft VALUES('42','example','[["echo","draft"]]',1)""")
+            old.execute("""INSERT INTO draft VALUES('43','empty','[]',0)""")
+        return path
+
+    async def test_import_idempotence_and_conflict(self):
+        from gdo.macro.migrate_sqlite import migrate
+        path = self.legacy()
+        before = path.read_bytes()
+        self.assertEqual(('ready', 1, 2), migrate(path))
+        self.assertIsNone(self.mod.store.saved('42', 'example'))
+        self.assertEqual(('imported', 1, 2), migrate(path, apply=True))
+        self.assertEqual(('unchanged', 1, 2), migrate(path, apply=True))
+        self.assertEqual(([['echo', 'saved']], False), self.mod.store.saved('42', 'example'))
+        self.assertIn('draft', await self.say('macro.preview'))
+        self.assertIn('Save or discard', await self.say('macro.load other'))
+        self.assertIn('saved', self.mod.store.manage('43', 'show', ['example', '42']))
+        self.assertEqual('empty', self.mod.store.manage('43', 'preview', []))
+        await self.say('macro.save')
+        self.assertEqual(([['echo', 'draft']], False), self.mod.store.saved('42', 'example'))
+        self.assertIn('draft', self.mod.store.manage('43', 'show', ['example', '42']))
+        with self.assertRaisesRegex(ValueError, 'different data'):
+            migrate(path, apply=True)
+        self.assertEqual(before, path.read_bytes())
+
+    async def test_import_rolls_back_after_first_insert(self):
+        import mysql.connector
+        from gdo.macro.migrate_sqlite import migrate
+        path = self.legacy()
+        self.db.query("CREATE TRIGGER stop_draft BEFORE INSERT ON gdo_macrodraft "
+                      "FOR EACH ROW SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='forced failure'")
+        self.addCleanup(self.db.query, 'DROP TRIGGER stop_draft')
+        with self.assertRaises(mysql.connector.Error):
+            migrate(path, apply=True)
+        self.assertIsNone(self.mod.store.saved('42', 'example'))
+        self.assertFalse(self.db.is_in_transaction())
+
+    async def test_invalid_source_and_orphan_are_rejected(self):
+        import sqlite3
+        from contextlib import closing
+        from gdo.macro.migrate_sqlite import migrate
+        path = self.legacy()
+        for change in ("UPDATE draft SET owner='99' WHERE owner='43'",
+                       "UPDATE macro SET steps='[[]]'",
+                       "UPDATE macro SET steps='bad json'"):
+            with closing(sqlite3.connect(path)) as old, old:
+                old.execute(change)
+            with self.assertRaises(ValueError):
+                migrate(path, apply=True)
+            self.assertIsNone(self.mod.store.saved('42', 'example'))
+            self.assertFalse(self.db.is_in_transaction())
+
+    async def test_flags_and_delete_cascade(self):
+        store = self.mod.store
+        for uid in ('42', '43'):
+            store.manage(uid, 'load', ['example'])
+            store.manage(uid, 'add', ['echo', uid])
+            store.manage(uid, 'save', [])
+            store.manage(uid, 'enabled', ['example', '1'])
+            store.manage(uid, 'load', ['example'])
+        with self.assertRaises(ValueError):
+            store.manage('43', 'show', ['example', '42'])
+        self.db.query('DELETE FROM gdo_user WHERE user_id=42')
+        self.assertIsNone(store.saved('42', 'example'))
+        with self.assertRaises(ValueError):
+            store.manage('42', 'preview', [])
+        self.assertIn('43', store.manage('43', 'preview', []))
+        self.assertEqual(([['echo', '43']], True), store.saved('43', 'example'))

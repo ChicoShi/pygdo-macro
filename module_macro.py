@@ -1,18 +1,22 @@
 """Route ordinary connector input before the core parses nested commands."""
 from functools import cached_property
 
-from gdo.base.Application import Application
 from gdo.base.GDO_Module import GDO_Module
 from gdo.base.ModuleLoader import ModuleLoader
+from gdo.macro.GDO_Macro import GDO_Macro
+from gdo.macro.GDO_MacroDraft import GDO_MacroDraft
 from gdo.macro.store import Store
 
 OPERATIONS = {'load','add','save','discard','show','preview','list','del','visible','enabled','run'}
 
 
 class module_macro(GDO_Module):
+    def gdo_classes(self):
+        return [GDO_Macro, GDO_MacroDraft]
+
     @cached_property
     def store(self):
-        return Store(Application.file_path('protected/macro'))
+        return Store()
 
     def gdo_subscribe_events(self):
         self.subscribe('new_message',self.route)
